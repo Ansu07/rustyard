@@ -4,9 +4,11 @@ mod actions;
 mod alternatives;
 mod apps;
 mod chrome;
+mod dates;
 mod dialog;
 mod icons;
 mod library;
+mod needs;
 mod onboard;
 mod own;
 mod pixels;
@@ -153,11 +155,52 @@ struct Found {
     partial: Vec<String>,
 }
 
+/// Discover's results for `query` and the features asked for against
+/// `index`, as positions in its app list, so a frame does not search again.
+struct Searched {
+    query: String,
+    need: Vec<String>,
+    include_unknown: bool,
+    index: std::sync::Weak<Index>,
+    hits: Vec<(usize, Replaces)>,
+    unknown: needs::Unknown,
+    /// Whether the words alone find any app, asked only when the features
+    /// leave none.
+    words_find: bool,
+}
+
+/// The features offered as filters for a category, or for all apps, kept
+/// between frames.
+struct Offered {
+    text: String,
+    category: Option<String>,
+    index: std::sync::Weak<Index>,
+    /// Each feature's id, with how many of the apps are known to have it.
+    features: Vec<(String, usize)>,
+}
+
+/// The apps a category page lists, as positions in `index`'s app list, for
+/// everything the list depends on, kept between frames.
+struct Browsed {
+    index: std::sync::Weak<Index>,
+    category: Option<String>,
+    desktop_only: bool,
+    sort: Sort,
+    need: Vec<String>,
+    include_unknown: bool,
+    apps: Vec<usize>,
+    unknown: needs::Unknown,
+}
+
+/// The program a search hit replaces, and how closely.
+type Replaces = Option<(String, Relation)>;
+
 #[derive(Debug, Clone)]
 enum Message {
     Onboard(onboard::Act),
     Sort(Sort),
     DesktopOnly(bool),
+    FilterSearch(SearchFilters),
     ToggleCategories,
     /// Show the featured app at this place, or the next one when `None`.
     Feature(Option<usize>),
@@ -171,6 +214,15 @@ enum Message {
     FilterInstalled(String),
     /// Show only one category on Discover, or all of them.
     Category(Option<String>),
+    /// Require this feature, by id, in the list shown, or stop requiring it.
+    Need(String),
+    ClearNeeds,
+    /// Also list apps no claim speaks of for a feature required.
+    IncludeUnknown(bool),
+    /// Open the Features menu, or close it.
+    ToggleFeatures,
+    /// The words typed to find a feature in the menu.
+    FindFeature(String),
     Open(String),
     Back,
     ToggleTech,
@@ -229,7 +281,9 @@ enum Message {
     UpdateSelf,
     /// What the update of Rustyard is doing; `None` as time passes.
     OwnProgress(Option<install::Progress>),
-    SelfUpdated(Result<(), String>),
+    SelfUpdated(Result<String, String>),
+    /// What Homebrew can install now, for a copy it put here.
+    HomebrewOffer(Option<self_update::Release>),
     ToggleOwnLog,
     Restart,
     StartMenuDone(Result<Own, String>),
@@ -261,6 +315,9 @@ struct Rustyard {
     page: Page,
     detail: Option<String>,
     query: String,
+    searched: std::cell::RefCell<Option<Searched>>,
+    offered: std::cell::RefCell<Option<Offered>>,
+    browsed: std::cell::RefCell<Option<Browsed>>,
     installed_query: String,
     /// The category Discover shows, or all.
     category: Option<String>,
@@ -291,6 +348,8 @@ struct Rustyard {
     /// What updates this copy when something else put it here. Looked up
     /// once: it reads the disk.
     managed: Option<self_update::Managed>,
+    /// [`Message::HomebrewOffer`]'s answer since the last registry check.
+    homebrew_offer: Option<self_update::Release>,
     /// This copy runs from elsewhere (a download, Temp) on Windows and can
     /// install itself.
     installable: bool,
@@ -318,8 +377,32 @@ struct Rustyard {
     walk: Option<onboard::Walk>,
     sort: Sort,
     desktop_only: bool,
+    /// Ids of the features every app listed must be known to have.
+    need: Vec<String>,
+    include_unknown: bool,
+    features_open: bool,
+    /// What was typed in the Features menu to find one.
+    feature_find: String,
+    search_filters: SearchFilters,
     categories_open: bool,
     featured: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SearchFilters {
+    desktop: bool,
+    current_os: bool,
+}
+
+impl Rustyard {
+    fn available_here(&self, app: &App) -> bool {
+        app.supports(self.host.platform.os) || matches!(self.plans.get(app.id()), Some(Ok(_)))
+    }
+
+    fn matches_search_filters(&self, app: &App) -> bool {
+        (!self.search_filters.desktop || app.manifest.gui)
+            && (!self.search_filters.current_os || self.available_here(app))
+    }
 }
 
 /// How a category page orders its apps.
@@ -400,12 +483,13 @@ fn work<T: Send + 'static>(
 
 /// Passes progress of `id` on as messages: a new phase at once, download
 /// bytes at most ten times a second, so a fast download does not redraw the
-/// window for every chunk.
+/// window for every chunk. The last bytes always count, as a finished download
+/// can wait for other apps.
 fn throttled(id: &str, send: impl Fn(Message)) -> impl FnMut(Progress) {
     let id = id.to_string();
     let mut last: Option<Instant> = None;
     move |p| {
-        let bytes = matches!(p, Progress::Download { .. });
+        let bytes = matches!(p, Progress::Download { done, total } if done != total);
         if bytes && last.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
             return;
         }
@@ -418,6 +502,7 @@ fn throttled(id: &str, send: impl Fn(Message)) -> impl FnMut(Progress) {
 fn progress_label(busy: &str, progress: Option<&Progress>) -> String {
     let mb = |b: u64| b as f64 / 1e6;
     match progress {
+        Some(Progress::Download { done, total }) if *total > 0 && done == total => "Downloaded".into(),
         Some(Progress::Download { done, total }) if *total > 0 => {
             format!("Downloading {:.1} / {:.1} MB", mb(*done), mb(*total))
         }
@@ -425,6 +510,7 @@ fn progress_label(busy: &str, progress: Option<&Progress>) -> String {
         Some(Progress::Verify) => "Verifying…".into(),
         Some(Progress::Extract) => "Unpacking…".into(),
         Some(Progress::Install) => "Installing…".into(),
+        Some(Progress::Failed(_)) => "Failed".into(),
         Some(Progress::Run(_) | Progress::Output(_)) | None => busy.into(),
     }
 }
@@ -525,7 +611,7 @@ fn capitalize(s: &str) -> String {
         .unwrap_or_default()
 }
 
-/// "★ Star · 71k": how many have starred it already. Without a count, the
+/// "Star · 71k": how many have starred it already. Without a count, the
 /// label alone.
 fn star_label(label: &str, stars: u64) -> String {
     if stars == 0 {
@@ -533,6 +619,28 @@ fn star_label(label: &str, stars: u64) -> String {
     } else {
         format!("{label} · {}", short_number(stars))
     }
+}
+
+/// The words of a button that opens GitHub to star a repository, after the
+/// orange star.
+fn starred<'a>(label: impl text::IntoFragment<'a>, size: f32, font: iced::Font) -> iced::widget::Row<'a, Message> {
+    row![
+        text("★").size(size).color(style::ORANGE),
+        text(label).size(size).font(font)
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+}
+
+/// Whatever is taller than its place, with the app's own scrollbar.
+fn scrolled<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> scrollable::Scrollable<'a, M> {
+    let bar = scrollable::Scrollbar::new()
+        .width(style::SCROLLBAR_WIDTH)
+        .scroller_width(style::SCROLLBAR_WIDTH)
+        .margin(2);
+    scrollable(content)
+        .direction(scrollable::Direction::Vertical(bar))
+        .style(style::scrollbar)
 }
 
 fn short_number(n: u64) -> String {
@@ -580,6 +688,43 @@ fn unofficial<'a>(app: &App) -> Element<'a, Message> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    Card,
+    Page,
+}
+
+/// How the app was built and Vulnerable dependencies, each with what it
+/// means on hover. A card shows only Verified build: the app's page explains
+/// the others.
+fn trust_marks<'a>(app: &App, place: Place) -> [Option<Element<'a, Message>>; 2] {
+    let unproven = || {
+        app.unverified_build_note()
+            .map(|note| ("Unverified build", Tone::Warn, note))
+            .or_else(|| app.large_repo_note().map(|note| ("Large repo", Tone::Neutral, note)))
+    };
+    let build = match (app.verified_build_note(), place) {
+        (Some(note), _) => Some(("Verified build", Tone::Patina, note)),
+        (None, Place::Page) => unproven(),
+        (None, Place::Card) => None,
+    };
+    let advisories = app
+        .advisories_note()
+        .filter(|_| place == Place::Page)
+        .map(|note| ("Vulnerable dependencies", Tone::Warn, note));
+    [build, advisories].map(|mark| {
+        mark.map(|(label, tone, note)| {
+            tooltip(
+                pill(label, tone),
+                container(text(note).size(12)).padding([7, 10]).style(style::hint),
+                tooltip::Position::Bottom,
+            )
+            .gap(6)
+            .into()
+        })
+    })
+}
+
 /// "Partly Rust" and how much of the code is Rust.
 fn partly_rust<'a>(app: &App) -> Element<'a, Message> {
     pill(format!("Partly Rust · {}%", app.meta.rust_percent), Tone::Rust)
@@ -604,33 +749,20 @@ fn verification_tone(v: Verification) -> Tone {
     }
 }
 
-fn relation<'a>(rel: Relation) -> Element<'a, Message> {
-    let name = if rel == Relation::Direct {
-        "Direct replacement"
-    } else {
-        "Partial alternative"
-    };
-    relation_tag(rel, name)
-}
-
-/// The relation in one word, for lists.
+/// How closely an app replaces a program, in the website's words.
 fn fit<'a>(rel: Relation) -> Element<'a, Message> {
-    relation_tag(rel, if rel == Relation::Direct { "Direct" } else { "Partial" })
-}
-
-fn relation_tag<'a>(rel: Relation, name: &'static str) -> Element<'a, Message> {
     let direct = rel == Relation::Direct;
     let meaning = if direct {
         "Same job, same way of working"
     } else {
-        "Overlaps, but works differently"
+        "Covers much of the same, but works its own way"
     };
     let tag = row![
         container(Space::new())
             .width(7)
             .height(7)
             .style(style::relation_dot(direct)),
-        text(name)
+        text(rel.label())
             .size(12.5)
             .font(style::MEDIUM)
             .style(move |t: &Theme| text::Style {
@@ -744,11 +876,13 @@ const RUST_ANYTHING: &str = "https://github.com/erkamyaman/rust-anything";
 const CONTRIBUTING: &str = "https://github.com/rustyardorg/rustyard/blob/main/CONTRIBUTING.md";
 /// Rustyard's own repository, where people star it.
 const REPO: &str = "https://github.com/rustyardorg/rustyard";
+/// Forwards to the current invite, so the app never holds one that expired.
+const DISCORD: &str = "https://rustyard.store/discord/";
 
 /// Opens a repository on GitHub, where the visitor stars it. Rustyard has no
 /// GitHub sign-in, so the click on Star happens on GitHub.
 fn star<'a>(label: impl text::IntoFragment<'a>, repository: &str) -> iced::widget::Button<'a, Message> {
-    button(text(label).size(13))
+    button(starred(label, 13.0, style::UI))
         .padding([6, 14])
         .style(style::secondary)
         .on_press(Message::Url(repository.to_string()))
@@ -810,7 +944,7 @@ fn empty<'a>(title: &'a str, body: &'a str, action: Option<(&'a str, Message)>) 
             )
             .height(38)
             .padding([0, 18])
-            .style(style::round(style::primary))
+            .style(style::primary)
             .on_press(msg),
         );
     }
@@ -855,7 +989,7 @@ impl Rustyard {
         std::thread::spawn(move || {
             managers.managers();
         });
-        let index = Arc::new(registry::load(&paths));
+        let index = Arc::new(registry::load(&paths, &config.registry_url));
         let receipts = receipts::load_all(&paths);
         let pending = install::updates(&index, &receipts);
         let own = cfg!(windows).then(|| start_menu::own_state(&paths));
@@ -881,6 +1015,7 @@ impl Rustyard {
             own_run: None,
             exe,
             managed,
+            homebrew_offer: None,
             paths,
             config,
             host,
@@ -889,6 +1024,9 @@ impl Rustyard {
             page: Page::Discover,
             detail: None,
             query: String::new(),
+            searched: std::cell::RefCell::new(None),
+            offered: std::cell::RefCell::new(None),
+            browsed: std::cell::RefCell::new(None),
             installed_query: String::new(),
             category: None,
             system_dark: None,
@@ -916,6 +1054,11 @@ impl Rustyard {
             walk: None,
             sort: Sort::Popular,
             desktop_only: false,
+            need: Vec::new(),
+            include_unknown: false,
+            features_open: false,
+            feature_find: String::new(),
+            search_filters: SearchFilters::default(),
             categories_open: false,
             featured: 0,
         };
@@ -987,10 +1130,13 @@ impl Rustyard {
         self.dark().map(style::theme)
     }
 
-    /// Load the index's logos that are not loaded or loading yet.
+    /// Load the index's logos that are not loaded or loading yet, the most
+    /// popular apps' first, as Discover lists them.
     fn load_icons(&mut self) -> Task<Message> {
+        let mut apps: Vec<&App> = self.index.apps.iter().collect();
+        apps.sort_by_key(|a| std::cmp::Reverse(a.meta.stars));
         let mut urls = Vec::new();
-        for url in self.index.apps.iter().filter_map(|a| a.meta.icon.as_ref()) {
+        for url in apps.into_iter().filter_map(|a| a.meta.icon.as_ref()) {
             if !self.icons.contains_key(url) {
                 self.icons.insert(url.clone(), None);
                 urls.push(url.clone());
@@ -1000,7 +1146,20 @@ impl Rustyard {
             return Task::none();
         }
         let paths = self.paths.clone();
-        work(move || icons::load(&paths, &urls), Message::Icons)
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            icons::load(&paths, &urls, |batch| {
+                let _ = tx.unbounded_send(batch);
+            });
+        });
+        Task::run(rx, Message::Icons)
+    }
+
+    /// Clean the logo cache after a new index, which must be a downloaded one.
+    fn remove_unused_icons(&self) -> Task<Message> {
+        let urls: Vec<String> = self.index.apps.iter().filter_map(|a| a.meta.icon.clone()).collect();
+        let paths = self.paths.clone();
+        work(move || icons::remove_unused(&paths, &urls), |()| Message::Dismiss).discard()
     }
 
     /// An app's logo on paper with a hairline around it, as in lists.
@@ -1090,7 +1249,18 @@ impl Rustyard {
 
     /// The newer Rustyard, until it is in place.
     fn own_release(&self) -> Option<&self_update::Release> {
-        self_update::available(&self.index, VERSION).filter(|_| self.own_update != OwnUpdate::Done)
+        let latest = self_update::available(&self.index, VERSION).filter(|_| self.own_update != OwnUpdate::Done)?;
+        if self.by_homebrew() {
+            self.homebrew_offer.as_ref()
+        } else {
+            Some(latest)
+        }
+    }
+
+    fn by_homebrew(&self) -> bool {
+        self.own_managed()
+            .and_then(self_update::Managed::homebrew_package)
+            .is_some()
     }
 
     fn own_managed(&self) -> Option<&self_update::Managed> {
@@ -1110,7 +1280,7 @@ impl Rustyard {
                     .padding([6, 14])
                     .style(style::secondary)
                     .on_press(Message::SkipStar),
-                button(text("★ Star Rustyard").size(13).font(style::SEMIBOLD))
+                button(starred("Star Rustyard", 13.0, style::SEMIBOLD))
                     .padding([6, 14])
                     .style(style::primary)
                     .on_press(Message::StarRustyard),
@@ -1147,7 +1317,7 @@ impl Rustyard {
                 left: PAGE_MARGIN,
             })
             .center_x(FILL);
-        let main = smooth::smooth(scrollable(page).id(iced::widget::Id::new(PAGE_SCROLL)).height(FILL));
+        let main = smooth::smooth(scrolled(page).id(iced::widget::Id::new(PAGE_SCROLL)).height(FILL));
         let divider = container(Space::new()).width(1).height(FILL).style(style::divider);
         let strip = container(chrome::strip(true));
         (
@@ -1285,10 +1455,10 @@ mod tests {
 
     #[test]
     fn star_buttons_show_how_many_starred_already() {
-        assert_eq!(star_label("★ Star", 71_234), "★ Star · 71.2k");
-        assert_eq!(star_label("★ Star", 136_000), "★ Star · 136k");
-        assert_eq!(star_label("★ Star", 512), "★ Star · 512");
-        assert_eq!(star_label("★ Star", 0), "★ Star");
+        assert_eq!(star_label("Star", 71_234), "Star · 71.2k");
+        assert_eq!(star_label("Star", 136_000), "Star · 136k");
+        assert_eq!(star_label("Star", 512), "Star · 512");
+        assert_eq!(star_label("Star", 0), "Star");
     }
 
     #[test]
@@ -1313,6 +1483,23 @@ mod tests {
         // Asking for a check does try them again, such as after a failure.
         let _ = app.update(Message::Sync);
         assert!(!app.auto_updated);
+    }
+
+    #[test]
+    fn a_homebrew_copy_is_offered_only_what_homebrew_has() {
+        let mut app = opened();
+        app.managed = self_update::managed_elsewhere(std::path::Path::new("/home/a/.cargo/bin/rustyard"));
+        app.managed.as_mut().unwrap().package = Some((Manager::HomebrewCask, "rustyardorg/tap/rustyard"));
+        let release = |v: &str| self_update::Release {
+            version: v.into(),
+            assets: Vec::new(),
+        };
+        Arc::make_mut(&mut app.index).rustyard = Some(release("v999.0.2"));
+        assert!(app.own_release().is_none(), "nothing until Homebrew is asked");
+        let _ = app.update(Message::HomebrewOffer(Some(release("999.0.1"))));
+        assert_eq!(app.own_release().unwrap().version, "999.0.1");
+        let _ = app.update(Message::HomebrewOffer(None));
+        assert!(app.own_release().is_none());
     }
 
     #[test]
@@ -1389,7 +1576,11 @@ mod tests {
         app.icons.clear();
         let index = (*app.index).clone();
         let task = app.update(Message::Synced(Ok(Some(index))));
-        assert_eq!(task.units(), before + 1, "logos and a new plan for the open page");
+        assert_eq!(
+            task.units(),
+            before + 2,
+            "logos, their cleanup and a new plan for the open page"
+        );
     }
 
     fn press(c: &str, modifiers: iced::keyboard::Modifiers) -> iced::keyboard::Event {
@@ -1424,6 +1615,51 @@ mod tests {
     }
 
     #[test]
+    fn search_filters_combine_and_clear_without_losing_the_query() {
+        let mut app = opened();
+        let mut candidate = app.index.apps[0].clone();
+        let os = app.host.platform.os;
+        candidate.meta.platforms.clear();
+        candidate.manifest.gui = false;
+        let _ = app.update(Message::Query("editor".into()));
+        assert!(app.matches_search_filters(&candidate));
+        let _ = app.update(Message::More);
+        let _ = app.update(Message::FilterSearch(SearchFilters {
+            desktop: true,
+            current_os: true,
+        }));
+        assert_eq!(app.shown, PAGE);
+        candidate.manifest.gui = true;
+        assert!(!app.matches_search_filters(&candidate));
+        let id = candidate.id().to_owned();
+        app.plans.insert(id.clone(), Err("no package".into()));
+        assert!(!app.matches_search_filters(&candidate));
+        let plan = Plan {
+            id: id.clone(),
+            name: candidate.manifest.name.clone(),
+            version: "1".into(),
+            action: Action::Package {
+                manager: Manager::Cargo,
+                package: id.clone(),
+                job: install::PackageJob::Install,
+            },
+            verification: Verification::PackageManager,
+            notes: vec![],
+            elevated: false,
+        };
+        app.plans.insert(id.clone(), Ok(plan));
+        assert!(app.matches_search_filters(&candidate));
+        app.plans.remove(&id);
+        candidate.meta.platforms.push(os);
+        assert!(app.matches_search_filters(&candidate));
+        candidate.manifest.gui = false;
+        assert!(!app.matches_search_filters(&candidate));
+        let _ = app.update(Message::FilterSearch(SearchFilters::default()));
+        assert!(app.matches_search_filters(&candidate));
+        assert_eq!(app.query, "editor");
+    }
+
+    #[test]
     fn installed_narrows_to_the_names_typed() {
         let mut app = opened();
         app.receipts = vec![receipt("zed"), receipt("ripgrep"), receipt("bat")];
@@ -1452,6 +1688,22 @@ mod tests {
         );
         let _ = app.update(Message::Category(None));
         assert!(index.apps.iter().all(|a| app.in_category(a)));
+    }
+
+    #[test]
+    fn a_card_shows_the_last_bytes_of_a_download_that_waits() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        let mut card = throttled("eza", |m| {
+            if let Message::Progress(id, p) = m {
+                sent.borrow_mut().push((id, progress_label("Updating…", Some(&p))));
+            }
+        });
+        for done in [1_000_000, 1_500_000, 2_000_000] {
+            card(Progress::Download { done, total: 2_000_000 });
+        }
+        let labels: Vec<_> = sent.borrow().iter().map(|(_, l)| l.clone()).collect();
+        assert_eq!(labels, ["Downloading 1.0 / 2.0 MB", "Downloaded"]);
+        assert!(sent.borrow().iter().all(|(id, _)| id == "eza"));
     }
 
     #[test]
@@ -1644,6 +1896,26 @@ mod tests {
         let (msg, error) = app.notice.clone().expect("a notice about the failed update");
         assert!(msg.contains("Foo: the release was pulled"), "{msg}");
         assert!(error);
+    }
+
+    #[test]
+    fn a_pulled_app_is_refused_with_its_date_as_the_window_writes_it() {
+        let mut app = opened();
+        let id = app.index.apps[0].id().to_string();
+        Arc::make_mut(&mut app.index)
+            .blocked
+            .push(rustyard_core::policy::Block {
+                app: id.clone(),
+                versions: Vec::new(),
+                sha256: Vec::new(),
+                reason: "Compromised.".into(),
+                date: "2026-12-17".into(),
+            });
+        let error = app.planner()(app.index.app(&id).unwrap()).unwrap_err();
+        assert!(
+            error.ends_with("was pulled from Rustyard on Dec 17, 2026: Compromised."),
+            "{error}"
+        );
     }
 
     /// Plan errors end with a period; the notice must not read "..".

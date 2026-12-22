@@ -9,6 +9,7 @@
 //! line in the user's shell profile that loads it. With nothing replaced,
 //! both are gone again.
 
+use crate::config::Config;
 use crate::manifest::Relation;
 use crate::paths::Paths;
 use crate::pkgmgr::which;
@@ -376,8 +377,13 @@ fn unreadable_names(paths: &Paths) -> Option<String> {
     let s = if n == 1 { "" } else { "s" };
     let names: Vec<String> = files
         .iter()
-        .filter_map(|p| p.file_name())
-        .map(|f| f.to_string_lossy().into_owned())
+        .filter_map(|p| {
+            let name = p.file_name()?.to_string_lossy();
+            Some(match receipts::misfiled_hint(p) {
+                Some(hint) => format!("{name} ({hint})"),
+                None => name.into_owned(),
+            })
+        })
         .collect();
     (n > 0).then(|| {
         format!(
@@ -467,7 +473,10 @@ fn gone(paths: &Paths, r: &Receipt) -> Vec<Takeover> {
     // its names, so they also go by the program they open.
     let mut programs: Vec<String> = r.executables.iter().map(|p| p.to_string_lossy().into_owned()).collect();
     if let Method::Package { .. } = r.method {
-        programs.push(package_command(r, registry::load(paths).app(&r.id)));
+        programs.push(package_command(
+            r,
+            registry::load(paths, &Config::load(paths).registry_url).app(&r.id),
+        ));
     }
     let mut gone = r.replaces.clone();
     gone.extend(programs.into_iter().map(|program| Takeover {

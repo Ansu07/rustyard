@@ -47,16 +47,21 @@ impl Rustyard {
             // What went wrong with old names, said once each.
             let mut notes: Vec<String> = Vec::new();
             let blocked = jobs.iter().any(|(.., t)| t.is_some()).then(replace::blocked).flatten();
-            for (i, (plan, app, takeover)) in jobs.iter().enumerate() {
+            let report = |i: usize| {
                 let mut last = None;
                 // The card shows bytes too, not only the progress window.
-                let mut card = throttled(&plan.id, |m| drop(tx.unbounded_send(m)));
-                let r = install::execute(plan, app, &host, &paths, false, &mut |p| {
+                let mut card = throttled(&jobs[i].0.id, |m| drop(tx.unbounded_send(m)));
+                move |p: Progress| {
                     card(p.clone());
                     if let Some(s) = Step::from_progress(p, &mut last) {
                         step(i, s);
                     }
-                });
+                }
+            };
+            let plans: Vec<&Plan> = jobs.iter().map(|(p, ..)| p).collect();
+            install::fetch_ahead(&plans, &paths, report, |i, download| {
+                let (plan, app, takeover) = &jobs[i];
+                let r = download.and_then(|d| install::complete(plan, app, &host, &paths, d, false, &mut report(i)));
                 let (r, note) = match r {
                     Ok(done) => (Ok(done.receipt), done.note),
                     Err(e) => (Err(e), None),
@@ -79,7 +84,7 @@ impl Rustyard {
                     },
                 );
                 results.push((plan.id.clone(), r.map_err(|e| e.to_string())));
-            }
+            });
             let wants_path = add_path
                 && results
                     .iter()
@@ -168,7 +173,8 @@ impl Rustyard {
         let (url, index) = (self.config.registry_url.clone(), self.index.clone());
         watch(
             move |report| {
-                // The index in memory can be an hour old: go to the newest release.
+                // The index in memory can be an hour old: go to the newest
+                // release. Homebrew installs what it has whatever this says.
                 let release = self_update::newest(&paths, &url, &index, &release);
                 self_update::update(
                     &release,
@@ -183,6 +189,17 @@ impl Rustyard {
             },
             Message::OwnProgress,
             Message::SelfUpdated,
+        )
+    }
+
+    fn ask_homebrew(&self) -> Task<Message> {
+        if !self.by_homebrew() || self_update::available(&self.index, VERSION).is_none() {
+            return Task::none();
+        }
+        let (index, managed) = (self.index.clone(), self.managed.clone());
+        work(
+            move || self_update::offered(&index, VERSION, managed.as_ref()),
+            Message::HomebrewOffer,
         )
     }
 
@@ -225,12 +242,12 @@ impl Rustyard {
 
     /// Works out how to install an app, or to update it the way it was
     /// installed. Runs off the window's thread.
-    fn planner(&self) -> impl Fn(&App) -> Result<Plan, String> + Send + 'static {
+    pub(super) fn planner(&self) -> impl Fn(&App) -> Result<Plan, String> + Send + 'static {
         let (host, config, installed) = (self.host.clone(), self.config.clone(), self.receipts.clone());
         let pulled = self.index.blocked.clone();
         move |app| {
             let receipt = installed.iter().find(|r| r.id == app.id());
-            install::plan_for(app, &host, &config, receipt, &pulled).map_err(|e| e.to_string())
+            install::plan_for(app, &host, &config, receipt, &pulled).map_err(|e| dates::in_text(&e.to_string()))
         }
     }
 
@@ -258,6 +275,7 @@ impl Rustyard {
                 self.shown = PAGE;
                 self.detail = None;
                 self.query.clear();
+                self.clear_needs();
                 if p == Page::Browse {
                     self.category = None;
                 }
@@ -274,10 +292,16 @@ impl Rustyard {
                 self.shown = PAGE;
                 return to_top();
             }
+            Message::FilterSearch(filters) => {
+                self.search_filters = filters;
+                self.shown = PAGE;
+                return to_top();
+            }
             Message::ToggleCategories => {
                 if self.page == Page::Browse && self.detail.is_none() && self.query.is_empty() {
                     self.categories_open = false;
                     self.page = Page::Discover;
+                    self.clear_needs();
                 } else {
                     self.categories_open = !self.categories_open;
                     if self.categories_open {
@@ -285,6 +309,7 @@ impl Rustyard {
                         self.category = None;
                         self.detail = None;
                         self.query.clear();
+                        self.clear_needs();
                         self.shown = PAGE;
                         return to_top();
                     }
@@ -355,6 +380,9 @@ impl Rustyard {
                 }
             }
             Message::Query(q) => {
+                if q.trim().is_empty() {
+                    self.clear_needs();
+                }
                 self.query = q;
                 self.shown = PAGE;
                 self.detail = None;
@@ -369,6 +397,7 @@ impl Rustyard {
                 ]);
             }
             Message::Category(c) => {
+                self.keep_needs_for(c.as_deref());
                 self.category = c;
                 self.shown = PAGE;
                 self.page = Page::Browse;
@@ -376,6 +405,17 @@ impl Rustyard {
                 self.query.clear();
                 return to_top();
             }
+            Message::Need(id) => self.toggle_need(id),
+            Message::ClearNeeds => {
+                self.clear_needs();
+                self.shown = PAGE;
+            }
+            Message::IncludeUnknown(on) => self.include_unknown = on,
+            Message::ToggleFeatures => {
+                self.features_open = !self.features_open;
+                self.feature_find.clear();
+            }
+            Message::FindFeature(words) => self.feature_find = words,
             Message::Open(id) => {
                 self.detail = Some(id.clone());
                 self.show_tech = false;
@@ -604,7 +644,7 @@ impl Rustyard {
                         }
                     }
                 }
-                let (line, hint) = summary(&installed, &failed, total, update);
+                let (line, hint) = summary(&installed, &failed, total, update, &self.receipts);
                 self.receipts = receipts::load_all(&self.paths);
                 self.refresh_updates();
                 let watching = self.run.as_ref().is_some_and(|r| r.id == run && !r.hidden);
@@ -670,19 +710,29 @@ impl Rustyard {
                 match r {
                     Ok(Some(i)) => {
                         self.index = Arc::new(i);
+                        let category = self.list_category().map(str::to_string);
+                        self.keep_needs_for(category.as_deref());
                         self.refresh_updates();
                         self.plans.clear();
                         self.sync_status = "updated".into();
                         self.auto_updated = true;
                         let open = self.detail.clone().map_or_else(Task::none, |id| self.plan(id));
-                        return Task::batch([self.load_icons(), self.auto_update_all(), open]);
+                        return Task::batch([
+                            self.load_icons(),
+                            self.remove_unused_icons(),
+                            self.auto_update_all(),
+                            open,
+                            self.ask_homebrew(),
+                        ]);
                     }
                     Ok(None) => {
                         self.sync_status = "up to date".into();
+                        let homebrew = self.ask_homebrew();
                         if !self.auto_updated {
                             self.auto_updated = true;
-                            return self.auto_update_all();
+                            return Task::batch([self.auto_update_all(), homebrew]);
                         }
+                        return homebrew;
                     }
                     Err(_) => self.sync_status = "offline, using cached".into(),
                 }
@@ -797,7 +847,9 @@ impl Rustyard {
                     run.open = !run.open;
                 }
             }
+            Message::HomebrewOffer(r) => self.homebrew_offer = r,
             Message::SelfUpdated(r) => {
+                let r = r.map(drop);
                 if let Some(run) = &mut self.own_run {
                     run.end(r.clone());
                 }
@@ -868,9 +920,17 @@ fn after(r: &Receipt, app: &App) -> Option<String> {
 
 /// How a run went, in one line: what happened, and what to do now (with a
 /// leading space, or empty). The toast shows both; the progress window,
-/// whose rows say what happened, only the second.
-fn summary(installed: &[Receipt], failed: &[(String, String)], total: usize, update: bool) -> (String, String) {
+/// whose rows say what happened, only the second. `before` is the receipts
+/// as they were, to tell an update that changed nothing.
+fn summary(
+    installed: &[Receipt],
+    failed: &[(String, String)],
+    total: usize,
+    update: bool,
+    before: &[Receipt],
+) -> (String, String) {
     let done = if update { "updated" } else { "installed" };
+    let unchanged = |r: &Receipt| update && before.iter().any(|b| b.id == r.id && b.version == r.version);
     let terminal = installed.iter().any(|r| !r.gui && !r.executables.is_empty());
     let assisted: Vec<&str> = installed
         .iter()
@@ -882,8 +942,21 @@ fn summary(installed: &[Receipt], failed: &[(String, String)], total: usize, upd
             let names: Vec<&str> = r.replaces.iter().map(|t| t.command.as_str()).collect();
             format!("{} is {done}. Typing {} now opens it.", r.name, names.join(" or "))
         }
+        ([r], []) if unchanged(r) => already_newest(r),
         ([r], []) => format!("{} is {done}.", r.name),
-        (_, []) => format!("{} apps {done}.", installed.len()),
+        (_, []) => {
+            let same: Vec<&str> = installed
+                .iter()
+                .filter(|r| unchanged(r))
+                .map(|r| r.name.as_str())
+                .collect();
+            match installed.len() - same.len() {
+                _ if same.is_empty() => format!("{} apps {done}.", installed.len()),
+                0 => format!("Nothing newer for {}.", same.join(", ")),
+                1 => format!("1 app {done}. Nothing newer for {}.", same.join(", ")),
+                n => format!("{n} apps {done}. Nothing newer for {}.", same.join(", ")),
+            }
+        }
         ([], [(id, e)]) if total == 1 => format!("{id} was not {done}: {e}"),
         _ => format!(
             "{} of {total} {done}; {} failed.",
@@ -905,6 +978,16 @@ fn summary(installed: &[Receipt], failed: &[(String, String)], total: usize, upd
     (line, hint)
 }
 
+fn already_newest(r: &Receipt) -> String {
+    let current = version::titled(&r.name, &r.version);
+    match &r.method {
+        Method::Package { manager, .. } => {
+            format!("{current} is already the newest version {} has.", manager.label())
+        }
+        _ => format!("{current} is already the newest version."),
+    }
+}
+
 /// Let the installed app take over `names`. Returns what to tell the user when
 /// the names do not open it everywhere; `blocked` is [`replace::blocked`].
 fn rename_note(paths: &Paths, app: &App, names: &[String], mode: NameMode, blocked: Option<&str>) -> Option<String> {
@@ -923,3 +1006,5 @@ pub(super) fn short_blocked() -> String {
 
 #[cfg(test)]
 mod rename_note_tests;
+#[cfg(test)]
+mod summary_tests;

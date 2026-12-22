@@ -58,7 +58,7 @@ impl OwnRun {
             o.fraction = None;
         };
         match p {
-            None => {}
+            None | Some(Progress::Failed(_)) => {}
             Some(Progress::Run(cmd)) => self.command = Some(cmd),
             Some(Progress::Output(out)) => self.output = out,
             Some(Progress::Download { done, total }) => {
@@ -158,7 +158,7 @@ impl OwnRun {
         .spacing(2);
         let log = if self.open {
             container(
-                scrollable(container(body).padding([8, 12]).width(FILL))
+                scrolled(container(body).padding([8, 12]).width(FILL))
                     .anchor_bottom()
                     .height(Length::Shrink),
             )

@@ -6,7 +6,8 @@
 //! result as a comment, so contributors never upload anything themselves.
 
 use super::audit::{AppReview, Check, FileRef, Outcome, Target, plain};
-use super::{enrich, linux_file, offered_files};
+use super::release_files::{linux_file, offered_files};
+use super::resolve::enrich;
 use rustyard_core::github;
 use rustyard_core::manifest::{Manifest, Source};
 use rustyard_core::net;
@@ -216,6 +217,7 @@ const VT_RETRY_SECS: u64 = 3600;
 pub const PROVENANCE: &str = "Provenance";
 pub const PUBLISHER: &str = "Publisher";
 pub const VIRUSTOTAL: &str = "VirusTotal";
+pub const MANIFEST: &str = "Manifest";
 
 /// Whether each file was built from the repository's source: GitHub attests
 /// the build, or GitHub Actions uploaded it from a tag on the default branch.
@@ -402,37 +404,55 @@ fn virustotal_check(files: &[File], vt: Option<&mut dyn Scanner>, now: u64) -> (
     };
     let mut table = String::from("| File | VirusTotal |\n|---|---|\n");
     let mut outcome = Outcome::Pass;
-    let mut flagged = 0;
+    let mut flagged = Vec::new();
+    let mut only_defender = Vec::new();
     for f in files {
         let (sha, verdict) = scan_file(f, vt, POLLS);
         let link = sha
             .as_deref()
             .map(|s| format!(" · [report]({})", virustotal::report_url(s)))
             .unwrap_or_default();
+        let name = format!("`{}`", plain(&f.name));
         let (o, result) = match &verdict {
-            Verdict::Done(s) if s.defender => (Outcome::Fail, "❌ Microsoft Defender flags it".to_string()),
-            Verdict::Done(s) if !s.clean() => (
-                Outcome::Fail,
-                format!("⚠️ {} of {} engines flag it", s.flagged, s.engines),
-            ),
-            Verdict::Done(s) => (
+            Verdict::Done(s) if s.defender && s.flagged == 1 => {
+                only_defender.push(name.clone());
+                (Outcome::Human, "👀 Only Microsoft Defender flags it".to_string())
+            }
+            Verdict::Done(s) if !s.clean() => {
+                let by = engine_list(&s.flagged_by);
+                flagged.push(format!("{by} flag {name}"));
+                (
+                    Outcome::Fail,
+                    format!("❌ {} of {} engines flag it: {by}", s.flagged, s.engines),
+                )
+            }
+            Verdict::Done(s) if s.flagged > 0 => (
                 Outcome::Pass,
-                format!("✅ {} of {} engines flag it", s.flagged, s.engines),
+                format!(
+                    "✅ {} of {} engines flag it: {}",
+                    s.flagged,
+                    s.engines,
+                    engine_list(&s.flagged_by)
+                ),
             ),
+            Verdict::Done(s) => (Outcome::Pass, format!("✅ 0 of {} engines flag it", s.engines)),
             Verdict::Pending => (Outcome::Wait, "⏳ VirusTotal is still analysing it".into()),
             Verdict::Failed(e) => (Outcome::Human, format!("👀 Not scanned: {}", plain(e))),
         };
-        if o == Outcome::Fail {
-            flagged += 1;
-        }
         outcome = outcome.max(o);
-        table.push_str(&format!("| `{}` | {result}{link} |\n", plain(&f.name)));
+        table.push_str(&format!("| {name} | {result}{link} |\n"));
     }
     let n = files.len();
     let detail = match outcome {
-        Outcome::Pass => format!("No engine flags any of its {n} files."),
-        Outcome::Fail => format!("{flagged} of {n} files are flagged: see the table below."),
+        Outcome::Pass | Outcome::Noted | Outcome::Unproven => format!("No engine flags any of its {n} files."),
+        Outcome::Fail => format!("{}.", flagged.join("; ")),
         Outcome::Wait => "Still analysing: see the table below.".to_string(),
+        Outcome::Human if !only_defender.is_empty() => format!(
+            "Only Microsoft Defender flags {} ({} of {n} files). One engine alone is often wrong, \
+             so a maintainer decides.",
+            only_defender.join(", "),
+            only_defender.len()
+        ),
         Outcome::Human => "Some files were not scanned: see the table below.".to_string(),
     };
     let mut check = Check::new(VIRUSTOTAL, outcome, detail);
@@ -440,6 +460,20 @@ fn virustotal_check(files: &[File], vt: Option<&mut dyn Scanner>, now: u64) -> (
         check.until = Some(rfc3339(now + VT_RETRY_SECS));
     }
     (check, table)
+}
+
+/// "A, B and C", or the first five and how many more.
+fn engine_list(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut shown: Vec<String> = names.iter().take(SHOWN).map(|n| plain(n)).collect();
+    if names.len() > SHOWN {
+        shown.push(format!("{} more", names.len() - SHOWN));
+    }
+    match shown.split_last() {
+        None => "unnamed engines".to_string(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// What the pull request that submits a manifest tells the review.
@@ -465,7 +499,7 @@ pub fn review_one(
         id: stem.to_string(),
         added: false,
         markdown: format!("### `{}`\n\n", plain(stem)),
-        checks: vec![Check::new("Manifest", Outcome::Fail, plain(&what))],
+        checks: vec![Check::new(MANIFEST, Outcome::Fail, plain(&what))],
         notes: String::new(),
         target: None,
         maker: None,
@@ -646,6 +680,11 @@ mod tests {
             flagged: u32::from(defender),
             engines: 60,
             defender,
+            flagged_by: if defender {
+                vec!["Microsoft Defender".into()]
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -677,6 +716,50 @@ mod tests {
         let (_, v) = scan_file(&file(Some(SHA)), &mut vt, 5);
         assert_eq!(v, Verdict::Done(scan(true)));
         assert_eq!((vt.lookups, vt.downloads, vt.uploads), (3, 1, 1));
+    }
+
+    #[test]
+    fn defender_alone_goes_to_a_maintainer_and_more_engines_fail() {
+        let flagged = |defender: bool, by: &[&str]| {
+            Lookup::Done(Scan {
+                flagged: by.len() as u32,
+                defender,
+                flagged_by: by.iter().map(|s| s.to_string()).collect(),
+                ..scan(false)
+            })
+        };
+        let run = |answer: Lookup| {
+            let mut vt = FakeVt {
+                answers: vec![answer],
+                ..FakeVt::default()
+            };
+            virustotal_check(&[file(Some(SHA))], Some(&mut vt), 0)
+        };
+        let (alone, _) = run(flagged(true, &["Microsoft Defender"]));
+        assert_eq!(alone.outcome, Outcome::Human);
+        assert!(
+            alone
+                .detail
+                .starts_with("Only Microsoft Defender flags `tool.zip` (1 of 1 files)"),
+            "{}",
+            alone.detail
+        );
+        let (both, table) = run(flagged(true, &["Kaspersky", "Microsoft Defender"]));
+        assert_eq!(both.outcome, Outcome::Fail);
+        assert_eq!(both.detail, "Kaspersky and Microsoft Defender flag `tool.zip`.");
+        assert!(
+            table.contains("❌ 2 of 60 engines flag it: Kaspersky and Microsoft Defender"),
+            "{table}"
+        );
+        assert_eq!(run(flagged(false, &["A", "B", "C"])).0.outcome, Outcome::Fail);
+        assert_eq!(run(flagged(false, &["A", "B"])).0.outcome, Outcome::Pass);
+    }
+
+    #[test]
+    fn a_long_list_of_engines_is_cut_short() {
+        let names: Vec<String> = ["A", "B", "C", "D", "E", "F", "G"].map(String::from).to_vec();
+        assert_eq!(engine_list(&names), "A, B, C, D, E and 2 more");
+        assert_eq!(engine_list(&names[..1]), "A");
     }
 
     #[test]
